@@ -13,6 +13,13 @@ from flask import (
     url_for,
 )
 
+from .crank import (
+    CrankError,
+    missing_slots,
+    solve_crank,
+    stage_factors,
+    transmission_fingerprint,
+)
 from .db import MAX_STAGES, bump_version, close_db, get_db, get_version, init_db
 from .seed import seed_sample
 from .solver import find_plan, parse_ratio, validate_plan
@@ -214,6 +221,79 @@ def create_app(db_path=None, seed=True):
 
     # ---------- 装配与锁位 ----------
 
+    def assembly_view(db):
+        """装配页的公共渲染数据（含盘车定位所需的传动信息）。"""
+        gears_, slots, stage_sums = load_state(db)
+        by_id = {g["id"]: g for g in gears_}
+        slot_by = {(s["stage"], s["position"]): s for s in slots}
+        slot_of = {s["gear_id"]: s for s in slots if s["gear_id"] is not None}
+        gear_opts = []
+        for g_ in gears_:
+            s = slot_of.get(g_["id"])
+            gear_opts.append(
+                {
+                    **g_,
+                    "where": (
+                        f"第{s['stage']}级·{POS_LABEL[s['position']]}" if s else "闲置"
+                    ),
+                }
+            )
+        stage_rows = []
+        for stage in range(1, MAX_STAGES + 1):
+            row = {"stage": stage, "required": stage_sums.get(stage), "slots": {}}
+            for pos in ("driver", "driven"):
+                s = slot_by[(stage, pos)]
+                row["slots"][pos] = {
+                    "gear_id": s["gear_id"],
+                    "locked": bool(s["locked"]),
+                }
+            stage_rows.append(row)
+
+        missing = missing_slots(gears_, slots, stage_sums)
+        missing_labels = [
+            f"第{stage}级{POS_LABEL[pos]}" for stage, pos in missing
+        ]
+        factors = (
+            stage_factors(gears_, slots, stage_sums)
+            if stage_sums and not missing
+            else {}
+        )
+        crank_stages = []
+        for stage in sorted(stage_sums):
+            driver = by_id.get(slot_by[(stage, "driver")]["gear_id"])
+            driven = by_id.get(slot_by[(stage, "driven")]["gear_id"])
+            factor = factors.get(stage)
+            factor_text = ""
+            if factor is not None:
+                factor_text = (
+                    str(factor.numerator)
+                    if factor.denominator == 1
+                    else f"{factor.numerator}/{factor.denominator}"
+                )
+            crank_stages.append(
+                {
+                    "stage": stage,
+                    "driver": driver,
+                    "driven": driven,
+                    "factor_text": factor_text,
+                }
+            )
+        return {
+            "stage_rows": stage_rows,
+            "gear_opts": gear_opts,
+            "crank_stages": crank_stages,
+            "crank_missing": missing_labels,
+            "crank_fp": transmission_fingerprint(gears_, slots, stage_sums),
+            "has_active_stage": bool(stage_sums),
+        }
+
+    def render_assembly(db, **crank_ctx):
+        ctx = assembly_view(db)
+        ctx.setdefault("crank_error", None)
+        ctx.setdefault("crank_result", None)
+        ctx.update(crank_ctx)
+        return render_template("assembly.html", **ctx)
+
     @app.route("/assembly", methods=["GET", "POST"])
     def assembly():
         db = get_db()
@@ -285,34 +365,69 @@ def create_app(db_path=None, seed=True):
             db.commit()
             flash(f"装配与锁位已保存（数据版本 v{get_version(db)}）", "ok")
             return redirect(url_for("assembly"))
-        gears_, slots, stage_sums = load_state(db)
-        by_id = {g["id"]: g for g in gears_}
-        slot_by = {(s["stage"], s["position"]): s for s in slots}
-        slot_of = {s["gear_id"]: s for s in slots if s["gear_id"] is not None}
-        gear_opts = []
-        for g_ in gears_:
-            s = slot_of.get(g_["id"])
-            gear_opts.append(
-                {
-                    **g_,
-                    "where": (
-                        f"第{s['stage']}级·{POS_LABEL[s['position']]}" if s else "闲置"
-                    ),
-                }
-            )
-        stage_rows = []
+        return render_assembly(db)
+
+    # ---------- 盘车定位 ----------
+
+    def parse_crank_checks():
+        """从表单读取所选级别及每轮当前/目标齿号。
+
+        返回 (checks, errors)。齿号格式错误统一收集，便于一次提示。
+        """
+        checks = []
+        errors = []
         for stage in range(1, MAX_STAGES + 1):
-            row = {"stage": stage, "required": stage_sums.get(stage), "slots": {}}
+            if request.form.get(f"crank_stage_{stage}") != "on":
+                continue
+            check = {"stage": stage}
             for pos in ("driver", "driven"):
-                s = slot_by[(stage, pos)]
-                row["slots"][pos] = {
-                    "gear_id": s["gear_id"],
-                    "locked": bool(s["locked"]),
-                }
-            stage_rows.append(row)
-        return render_template(
-            "assembly.html", stage_rows=stage_rows, gear_opts=gear_opts
-        )
+                label = POS_LABEL[pos]
+                values = {}
+                for field, name in (("current", "当前"), ("target", "目标")):
+                    raw = request.form.get(f"{field}_{pos}_{stage}", "").strip()
+                    if raw == "":
+                        errors.append(f"第{stage}级{label}：请填写{name}齿号")
+                        continue
+                    try:
+                        values[field] = int(raw)
+                    except ValueError:
+                        errors.append(f"第{stage}级{label}：{name}齿号须为整数")
+                check[pos] = values
+            checks.append(check)
+        if not checks and not errors:
+            errors.append("请至少勾选一级传动进行检查")
+        return checks, errors
+
+    @app.post("/assembly/crank")
+    def assembly_crank():
+        db = get_db()
+        gears_, slots, stage_sums = load_state(db)
+        is_ajax = request.headers.get("X-Requested-With") == "fetch"
+
+        def fail(message):
+            if is_ajax:
+                return {"ok": False, "error": message}, 422
+            return render_assembly(db, crank_error=message)
+
+        fp = request.form.get("crank_fp", "")
+        current_fp = transmission_fingerprint(gears_, slots, stage_sums)
+        if fp != current_fp:
+            return fail(
+                "参与传动的级别、件号或齿数已变化，请按当前装配重新填写齿号。"
+            )
+
+        checks, errors = parse_crank_checks()
+        if errors:
+            return fail("；".join(errors))
+
+        try:
+            result = solve_crank(gears_, slots, stage_sums, checks)
+        except CrankError as exc:
+            return fail(str(exc))
+
+        if is_ajax:
+            return {"ok": True, "result": result}
+        return render_assembly(db, crank_result=result)
 
     # ---------- 方案计算 ----------
 

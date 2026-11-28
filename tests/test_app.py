@@ -197,3 +197,163 @@ def test_version_bumps_on_every_mutation(env):
     assert get_version(db_path) == 3
     client.post(f"/gears/{gear_id(db_path, 'P-301')}/delete")
     assert get_version(db_path) == 4
+
+
+# ---------- 盘车定位 ----------
+
+CRANK_FP_RE = re.compile(r'name="crank_fp" value="([0-9a-f]+)"')
+
+
+def crank_payload(client, checks, fp=None):
+    """构造盘车表单；checks: {stage: (cur_d, tgt_d, cur_n, tgt_n)}。"""
+    if fp is None:
+        html = client.get("/assembly").get_data(as_text=True)
+        fp = CRANK_FP_RE.search(html).group(1)
+    data = {"crank_fp": fp}
+    for stage, (cd, td, cn, tn) in checks.items():
+        data[f"crank_stage_{stage}"] = "on"
+        data[f"current_driver_{stage}"] = str(cd)
+        data[f"target_driver_{stage}"] = str(td)
+        data[f"current_driven_{stage}"] = str(cn)
+        data[f"target_driven_{stage}"] = str(tn)
+    return data
+
+
+def crank_json(client, data):
+    resp = client.post(
+        "/assembly/crank", data=data, headers={"X-Requested-With": "fetch"}
+    )
+    return resp.status_code, resp.get_json()
+
+
+def test_assembly_page_has_crank_panel(env):
+    client, _ = env
+    html = client.get("/assembly").get_data(as_text=True)
+    assert "盘车定位" in html
+    assert "crank_fp" in html
+    assert "当前齿号" in html and "目标齿号" in html
+
+
+def test_crank_sample_minimum_steps(env):
+    client, _ = env
+    # 样例：30/70、50/70、30/50，输入轴步数因子 1、5/7、15/49。
+    # 只选第 1 级、全取 0 号齿：n≡0(30)、n≡0(70) -> 最小 210 步。
+    status, body = crank_json(client, crank_payload(client, {1: (0, 0, 0, 0)}))
+    assert status == 200 and body["ok"]
+    assert body["result"]["steps"] == 210
+
+    status, body = crank_json(
+        client, crank_payload(client, {1: (0, 0, 0, 0), 2: (0, 0, 0, 0), 3: (0, 0, 0, 0)})
+    )
+    assert status == 200 and body["ok"]
+    assert body["result"]["steps"] == 1470
+    assert body["result"]["period"] == 1470
+
+
+def test_crank_individual_feasible_not_simultaneous(env):
+    """分别可达但无法同时到位：构造一个齿比 1/2 的两级轮系。
+
+    改为：第 1 级 10/20、第 2 级 10/20（齿数和 30/30），m2 = n·10/20 = n/2。
+    - 第 1 级从动轮 0→10 号齿：n ≡ 10 (mod 20)，即 n 为奇数；
+    - 第 2 级两轮 0 号齿到位：n/2 ≡ 0 (mod 20)，即 n 为 40 的倍数。
+    两级各自有解（10 步、40 步），放在一起奇偶冲突，无法同时到位。
+    """
+    client, db_path = env
+    # 新增齿轮并装配：第 1 级 A1(10)/B1(20)，第 2 级 A2(10)/B2(20)
+    for part, teeth in (("A1", 10), ("B1", 20), ("A2", 10), ("B2", 20)):
+        client.post("/gears", data={"part_no": part, "teeth": str(teeth)})
+    ids = {p: gear_id(db_path, p) for p in ("A1", "B1", "A2", "B2")}
+    data = {
+        "sum_1": "30", "driver_1": str(ids["A1"]), "driven_1": str(ids["B1"]),
+        "sum_2": "30", "driver_2": str(ids["A2"]), "driven_2": str(ids["B2"]),
+        "sum_3": "", "sum_4": "",
+    }
+    client.post("/assembly", data=data)
+
+    level1 = {1: (0, 0, 0, 10)}
+    level2 = {2: (0, 0, 0, 0)}
+    status, body = crank_json(client, crank_payload(client, level1))
+    assert status == 200 and body["result"]["steps"] == 10
+    status, body = crank_json(client, crank_payload(client, level2))
+    assert status == 200 and body["result"]["steps"] == 40
+
+    status, body = crank_json(
+        client, crank_payload(client, {1: (0, 0, 0, 10), 2: (0, 0, 0, 0)})
+    )
+    assert status == 422
+    assert body["ok"] is False
+    assert "无法同时到位" in body["error"]
+
+
+def test_crank_stale_fingerprint_requires_reentry(env):
+    client, db_path = env
+    data = crank_payload(client, {1: (0, 0, 0, 0)})
+    # 另一个窗口改动了参与传动的件号（P-101 -> P-201，齿数和仍满足）
+    p201, p102 = gear_id(db_path, "P-201"), gear_id(db_path, "P-102")
+    client.post("/assembly", data={
+        "sum_1": "100", "driver_1": str(p201), "driven_1": str(p102),
+        "sum_2": "120", "driver_2": str(gear_id(db_path, "P-103")),
+        "driven_2": str(gear_id(db_path, "P-104")),
+        "sum_3": "80", "driver_3": str(gear_id(db_path, "P-105")),
+        "driven_3": str(gear_id(db_path, "P-106")),
+        "sum_4": "",
+    })
+    status, body = crank_json(client, data)
+    assert status == 422
+    assert body["ok"] is False
+    assert "重新填写" in body["error"]
+
+    # 闲置件增减不应触发重新填写
+    fresh = crank_payload(client, {1: (0, 0, 0, 0)})
+    client.post("/gears", data={"part_no": "P-777", "teeth": "11"})
+    status, body = crank_json(client, fresh)
+    assert status == 200 and body["ok"]
+
+
+def test_crank_requires_selection_and_valid_range(env):
+    client, _ = env
+    status, body = crank_json(client, {"crank_fp": "x"})
+    assert status == 422 and "重新填写" in body["error"]
+    # 正确指纹但不勾选级别
+    html = client.get("/assembly").get_data(as_text=True)
+    fp = CRANK_FP_RE.search(html).group(1)
+    status, body = crank_json(client, {"crank_fp": fp})
+    assert status == 422 and "至少勾选" in body["error"]
+    # 目标齿号越界
+    status, body = crank_json(client, crank_payload(client, {1: (0, 30, 0, 0)}))
+    assert status == 422 and "0～29" in body["error"]
+
+
+def test_crank_missing_assembly_hint(env):
+    client, db_path = env
+    # 清空第 2 级从动轮
+    client.post("/assembly", data={
+        "sum_1": "100", "driver_1": str(gear_id(db_path, "P-101")),
+        "driven_1": str(gear_id(db_path, "P-102")),
+        "sum_2": "120", "driver_2": str(gear_id(db_path, "P-103")),
+        "driven_2": "",
+        "sum_3": "80", "driver_3": str(gear_id(db_path, "P-105")),
+        "driven_3": str(gear_id(db_path, "P-106")),
+        "sum_4": "",
+    })
+    html = client.get("/assembly").get_data(as_text=True)
+    assert "装配不全，请先补齐" in html
+    assert "第2级从动轮" in html
+    # 前端表单被隐藏/禁用
+    assert 'id="crank-form"' in html and "hidden" in html
+    # 直接 POST 仍被服务端拦截
+    html = client.get("/assembly").get_data(as_text=True)
+    fp = CRANK_FP_RE.search(html).group(1)
+    data = crank_payload(client, {1: (0, 0, 0, 0)}, fp=fp)
+    status, body = crank_json(client, data)
+    assert status == 422 and "装配不全" in body["error"]
+
+
+def test_crank_non_ajax_renders_server_side(env):
+    client, _ = env
+    data = crank_payload(client, {1: (0, 0, 0, 0)})
+    resp = client.post("/assembly/crank", data=data)
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+    assert "最少需盘车" in html and "<strong>210</strong>" in html
+

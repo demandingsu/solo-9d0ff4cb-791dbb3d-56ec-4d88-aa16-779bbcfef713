@@ -34,4 +34,186 @@
   {% endfor %}
   <button type="submit">保存装配与锁位</button>
 </form>
+
+<section class="crank">
+  <h3>盘车定位</h3>
+  <p class="hint">
+    检修时用手盘车，找到所选齿对同时啮合的位置。启用的级别按顺序串接：
+    前一级从动轮与下一级主动轮同轴。输入轴主动轮每转过一齿记 1 步；
+    每轮齿号从 0 起，按齿进入啮合的顺序编号。
+  </p>
+  {% if not has_active_stage %}
+  <p class="bad">尚未启用任何传动级，请先在上方启用并装配至少一级。</p>
+  {% elif crank_missing %}
+  <p class="bad">
+    装配不全，请先补齐：{{ crank_missing | join('、') }}。
+    补齐后即可进行盘车定位。
+  </p>
+  {% endif %}
+  {% if crank_error %}<p class="bad">{{ crank_error }}</p>{% endif %}
+  {% if crank_stages %}
+  <form method="post" action="{{ url_for('assembly_crank') }}" id="crank-form"
+        {% if crank_missing %}hidden{% endif %}>
+    <input type="hidden" name="crank_fp" value="{{ crank_fp }}">
+    <table class="crank-table">
+      <thead>
+        <tr>
+          <th>检查</th><th>级</th><th>槽位</th><th>件号</th><th>齿数</th>
+          <th>每输入 1 步 / 本级转过齿数</th>
+          <th>当前齿号</th><th>目标齿号</th><th>到位时啮合齿号</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for s in crank_stages %}
+        {% if s.driver and s.driven %}
+        <tr>
+          <td rowspan="2">
+            <input type="checkbox" name="crank_stage_{{ s.stage }}"
+                   class="stage-check" data-stage="{{ s.stage }}"
+                   {% if request.form.get('crank_stage_' ~ s.stage) == 'on' %}checked{% endif %}>
+          </td>
+          <td rowspan="2">第{{ s.stage }}级</td>
+          <td>主动轮</td>
+          <td>{{ s.driver.part_no }}</td><td>{{ s.driver.teeth }}</td>
+          <td rowspan="2" class="factor">{{ s.factor_text }}</td>
+          <td><input type="number" min="0" max="{{ s.driver.teeth - 1 }}"
+                     name="current_driver_{{ s.stage }}" class="tooth"
+                     data-stage="{{ s.stage }}"
+                     value="{{ request.form.get('current_driver_' ~ s.stage, '') }}"></td>
+          <td><input type="number" min="0" max="{{ s.driver.teeth - 1 }}"
+                     name="target_driver_{{ s.stage }}" class="tooth"
+                     data-stage="{{ s.stage }}"
+                     value="{{ request.form.get('target_driver_' ~ s.stage, '') }}"></td>
+          <td class="meshing" data-stage="{{ s.stage }}">—</td>
+        </tr>
+        <tr>
+          <td>从动轮</td>
+          <td>{{ s.driven.part_no }}</td><td>{{ s.driven.teeth }}</td>
+          <td><input type="number" min="0" max="{{ s.driven.teeth - 1 }}"
+                     name="current_driven_{{ s.stage }}" class="tooth"
+                     data-stage="{{ s.stage }}"
+                     value="{{ request.form.get('current_driven_' ~ s.stage, '') }}"></td>
+          <td><input type="number" min="0" max="{{ s.driven.teeth - 1 }}"
+                     name="target_driven_{{ s.stage }}" class="tooth"
+                     data-stage="{{ s.stage }}"
+                     value="{{ request.form.get('target_driven_' ~ s.stage, '') }}"></td>
+          <td class="meshing" data-stage="{{ s.stage }}">—</td>
+        </tr>
+        {% else %}
+        <tr class="inactive">
+          <td></td>
+          <td>第{{ s.stage }}级</td>
+          <td colspan="7">该级槽位未装齐，补齐后可参与盘车定位。</td>
+        </tr>
+        {% endif %}
+      {% endfor %}
+      </tbody>
+    </table>
+    <button type="submit" {% if crank_missing %}disabled{% endif %}>计算最少盘车步数</button>
+  </form>
+  <div id="crank-result" class="crank-result" aria-live="polite"></div>
+  {% if crank_result %}
+  <div class="crank-result">
+    <p class="steps">
+      最少需盘车 <strong>{{ crank_result.steps }}</strong> 步（输入轴主动轮转过
+      {{ crank_result.steps }} 齿）；
+      此后每 {{ crank_result.period }} 步重复一次。
+    </p>
+    <table>
+      <thead>
+        <tr><th>级</th><th>槽位</th><th>件号</th><th>齿数</th>
+            <th>本级转过齿数</th><th>当前齿号</th><th>目标齿号</th>
+            <th>到位时啮合齿号</th></tr>
+      </thead>
+      <tbody>
+      {% for s in crank_result.stages %}
+        {% for pos, label in [('driver', '主动轮'), ('driven', '从动轮')] %}
+        <tr>
+          {% if loop.first %}<td rowspan="2">第{{ s.stage }}级</td>{% endif %}
+          <td>{{ label }}</td>
+          <td>{{ s[pos].part_no }}</td>
+          <td>{{ s[pos].teeth }}</td>
+          <td>{{ s.advance }}</td>
+          <td>{{ s[pos].current }}</td>
+          <td>{{ s[pos].target }}</td>
+          <td>{{ s[pos].meshing_tooth }}</td>
+        </tr>
+        {% endfor %}
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% endif %}
+</section>
+<script>
+(function () {
+  var form = document.getElementById("crank-form");
+  if (!form) return;
+  var resultBox = document.getElementById("crank-result");
+
+  function stageInputs(stage) {
+    return form.querySelectorAll('.tooth[data-stage="' + stage + '"]');
+  }
+  // 勾选/取消级别时，启用/禁用该级输入框
+  form.querySelectorAll(".stage-check").forEach(function (box) {
+    function sync() {
+      stageInputs(box.dataset.stage).forEach(function (inp) {
+        inp.disabled = !box.checked;
+        inp.required = box.checked;
+      });
+    }
+    box.addEventListener("change", sync);
+    sync();
+  });
+
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    resultBox.innerHTML = "";
+    var data = new FormData(form);
+    // disabled 的输入不会进入 FormData；勾选的级别其输入已启用
+    fetch(form.action, {
+      method: "POST",
+      body: data,
+      headers: {"X-Requested-With": "fetch"}
+    }).then(function (resp) {
+      return resp.json();
+    }).then(function (body) {
+      if (!body.ok) {
+        resultBox.innerHTML = '<p class="bad"></p>';
+        resultBox.querySelector(".bad").textContent = body.error;
+        return;
+      }
+      var r = body.result;
+      var html = '<p class="steps">最少需盘车 <strong>' + r.steps +
+        '</strong> 步（输入轴主动轮转过 ' + r.steps + ' 齿）；此后每 ' +
+        r.period + ' 步重复一次。</p>';
+      html += '<table><thead><tr><th>级</th><th>槽位</th><th>件号</th>' +
+        '<th>齿数</th><th>本级转过齿数</th><th>当前齿号</th>' +
+        '<th>目标齿号</th><th>到位时啮合齿号</th></tr></thead><tbody>';
+      r.stages.forEach(function (s) {
+        [["driver", "主动轮"], ["driven", "从动轮"]].forEach(function (pair, i) {
+          var p = s[pair[0]];
+          html += "<tr>";
+          if (i === 0) html += '<td rowspan="2">第' + s.stage + "级</td>";
+          html += "<td>" + pair[1] + "</td><td>" + p.part_no + "</td><td>" +
+            p.teeth + "</td><td>" + s.advance + "</td><td>" + p.current +
+            "</td><td>" + p.target + "</td><td>" + p.meshing_tooth +
+            "</td></tr>";
+        });
+        // 将到位齿号回填到输入表，便于核对
+        form.querySelectorAll('.meshing[data-stage="' + s.stage + '"]')
+          .forEach(function (cell, idx) {
+            cell.textContent = idx === 0 ? s.driver.meshing_tooth
+                                         : s.driven.meshing_tooth;
+          });
+      });
+      html += "</tbody></table>";
+      resultBox.innerHTML = html;
+    }).catch(function () {
+      resultBox.innerHTML = '<p class="bad">请求失败，请重试。</p>';
+    });
+  });
+})();
+</script>
 {% endblock %}

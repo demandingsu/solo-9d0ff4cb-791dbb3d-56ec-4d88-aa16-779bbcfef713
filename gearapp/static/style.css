@@ -25,3 +25,12 @@ fieldset { background: #fff; border: 1px solid #d8dee6; border-radius: 6px; marg
 .hint { color: #667; font-size: 13px; }
 .bad { color: #c0392b; font-weight: bold; }
 .src { color: #667; font-size: 12px; margin-left: 6px; }
+.crank { margin-top: 28px; }
+.crank h3 { margin-bottom: 4px; }
+.crank-table td { vertical-align: middle; }
+.crank-table input[type="number"] { width: 72px; }
+.crank-table .factor { font-family: monospace; color: #3d5a80; }
+.crank-result { margin-top: 10px; }
+.crank-result .steps { font-size: 16px; background: #eef2f7; padding: 10px 14px; border-radius: 6px; }
+.crank-result .steps strong { color: #1d5c2e; font-size: 20px; }
+[hidden] { display: none !important; }
